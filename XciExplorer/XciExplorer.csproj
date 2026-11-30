@@ -1,0 +1,31 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>XciExplorer</AssemblyName>
+    <RootNamespace>XciExplorer</RootNamespace>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationDefaultFont>Segoe UI, 9pt</ApplicationDefaultFont>
+    <ApplicationIcon>Resources\app.ico</ApplicationIcon>
+    <Product>XCI Explorer</Product>
+    <AssemblyTitle>XCI Explorer</AssemblyTitle>
+    <Description>XCI Explorer</Description>
+    <Copyright>Open Source</Copyright>
+    <!-- The only place a version is written: the file version, the assembly
+         version and the release tag in the build workflow all follow it. -->
+    <Version>3.0.0</Version>
+    <!-- The Windows API baseline the app claims, not the oldest system it runs
+         on: .NET 11 itself needs Windows 10 1607 or newer either way. -->
+    <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition=" '$(Configuration)' == 'Release' ">
+    <DebugSymbols>false</DebugSymbols>
+    <DebugType>None</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="XciExplorer.Tests" />
+  </ItemGroup>
+</Project>
