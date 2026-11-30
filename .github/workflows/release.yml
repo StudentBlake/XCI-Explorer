@@ -1,0 +1,209 @@
+name: Release
+
+# Manual only: run it from the Actions tab. Both builds are published to a
+# draft release, nothing goes public until the draft is published by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, for example 2.1.0. Defaults to the Version property in the project file.
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and draft a release
+    runs-on: windows-latest
+    env:
+      PROJECT: XciExplorer/XciExplorer.csproj
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+        with:
+          # The change log is built from the commits since the previous tag.
+          fetch-depth: 0
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            11.0.x
+          include-prerelease: true
+
+      - name: Work out the version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = $env:INPUT_VERSION.Trim()
+          if (-not $version) {
+            $match = Select-String -Path $env:PROJECT -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
+            if (-not $match) { throw 'No <Version> in the project file and no version given.' }
+            $version = $match.Matches[0].Groups[1].Value.Trim()
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=v$version"
+          "Building XCI Explorer $version"
+
+      - name: Check that the version is not taken
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git fetch --tags --force
+          if (git tag --list $env:TAG) {
+            throw "$env:TAG already exists. Bump the Version property or run again with a different version."
+          }
+
+      - name: Run the tests
+        run: dotnet test XciExplorer.sln -c Release --nologo
+
+      - name: Publish the framework dependent build
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet publish $env:PROJECT -c Release `
+            /p:PublishProfile=FrameworkDependent `
+            /p:Version=$env:VERSION `
+            /p:DebugType=none /p:DebugSymbols=false /p:IncludeSymbols=false `
+            /p:PublishDir=$env:GITHUB_WORKSPACE/out/framework-dependent/
+
+      - name: Publish the portable build
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet publish $env:PROJECT -c Release `
+            /p:PublishProfile=SelfContained `
+            /p:Version=$env:VERSION `
+            /p:DebugType=none /p:DebugSymbols=false /p:IncludeSymbols=false `
+            /p:PublishDir=$env:GITHUB_WORKSPACE/out/portable/
+
+      - name: Pack the builds
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          Compress-Archive -Path out/framework-dependent/* -DestinationPath "XciExplorer-$env:VERSION-win-x64-FrameworkDependent.zip" -CompressionLevel Optimal
+          Compress-Archive -Path out/portable/* -DestinationPath "XciExplorer-$env:VERSION-win-x64-Portable.zip" -CompressionLevel Optimal
+          Get-ChildItem *.zip | Format-Table Name, Length
+
+      - name: Check the archives leak nothing
+        shell: pwsh
+        run: |
+          # Debug symbols map the binaries back to the machine that built them,
+          # and key files are nobody's business but the user's. Stop the run
+          # rather than publish either.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $workspace = $env:GITHUB_WORKSPACE
+          $forward = $workspace.Replace('\', '/')
+          $leaks = [Collections.Generic.List[string]]::new()
+
+          foreach ($zip in Get-ChildItem *.zip) {
+            $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+            try {
+              foreach ($entry in $archive.Entries) {
+                "checking $($zip.Name)/$($entry.FullName)"
+                if ($entry.FullName -match '\.(pdb|map|keys)$') {
+                  $leaks.Add("$($zip.Name): $($entry.FullName)")
+                }
+
+                if ($entry.Name -match '\.(exe|dll)$') {
+                  $stream = $entry.Open()
+                  $buffer = New-Object IO.MemoryStream
+                  $stream.CopyTo($buffer)
+                  $stream.Dispose()
+                  $text = [Text.Encoding]::GetEncoding('ISO-8859-1').GetString($buffer.ToArray())
+                  if ($text.Contains($workspace) -or $text.Contains($forward)) {
+                    $leaks.Add("$($zip.Name): $($entry.FullName) carries the build path")
+                  }
+                }
+              }
+            }
+            finally {
+              $archive.Dispose()
+            }
+          }
+
+          if ($leaks.Count) {
+            $leaks
+            throw 'The release files would ship debug symbols, key files or a build machine path.'
+          }
+
+          'Clean: no debug symbols, no key files, no build machine path.'
+
+      - name: Write the change log
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # Previous tag, ignoring the one this run is about to create.
+          $previous = git describe --tags --abbrev=0 --exclude $env:TAG 2>$null
+          $range = if ($previous) { "$previous..HEAD" } else { 'HEAD' }
+
+          $features = [Collections.Generic.List[string]]::new()
+          $fixes = [Collections.Generic.List[string]]::new()
+          $other = [Collections.Generic.List[string]]::new()
+
+          foreach ($line in (git log $range --no-merges --pretty=format:'%h%x09%s')) {
+            if (-not $line.Trim()) { continue }
+            $sha, $subject = $line -split "`t", 2
+            $entry = "- $subject ($sha)"
+
+            # Commits written as feat: or fix: land under their own heading;
+            # plain sentences stay under Other changes.
+            if ($subject -match '^feat(\([^)]*\))?!?:\s*(.*)$') {
+              $features.Add("- $($Matches[2]) ($sha)")
+            }
+            elseif ($subject -match '^fix(\([^)]*\))?!?:\s*(.*)$') {
+              $fixes.Add("- $($Matches[2]) ($sha)")
+            }
+            else {
+              $other.Add($entry)
+            }
+          }
+
+          $notes = [Collections.Generic.List[string]]::new()
+          $notes.Add("## Features")
+          if ($features.Count) { $notes.AddRange($features) } else { $notes.Add('- Nothing new this time.') }
+          $notes.Add('')
+          $notes.Add('## Fixes')
+          if ($fixes.Count) { $notes.AddRange($fixes) } else { $notes.Add('- Nothing fixed this time.') }
+          if ($other.Count) {
+            $notes.Add('')
+            $notes.Add('## Other changes')
+            $notes.AddRange($other)
+          }
+
+          $notes.Add('')
+          $notes.Add('**Portable** needs nothing installed. **Framework dependent** is the smaller download and needs the .NET 11 Windows Desktop runtime.')
+          if ($previous) {
+            $notes.Add('')
+            $notes.Add("Full comparison: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/compare/$previous...$env:TAG")
+          }
+
+          $notes | Set-Content -Path notes.md -Encoding utf8
+          Get-Content notes.md
+
+      - name: Create the draft release
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:TAG `
+            --draft `
+            --target $env:GITHUB_SHA `
+            --title "XCI Explorer $env:VERSION" `
+            --notes-file notes.md `
+            "XciExplorer-$env:VERSION-win-x64-Portable.zip" `
+            "XciExplorer-$env:VERSION-win-x64-FrameworkDependent.zip"
