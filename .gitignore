@@ -396,3 +396,6 @@ FodyWeavers.xsd
 
 # JetBrains Rider
 *.sln.iml
+# Local key dumps and scratch files (never commit console keys)
+_temp/
+*.keys
